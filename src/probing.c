@@ -129,6 +129,11 @@ void get_coloring_dimension(){
 
   if(g.trace_op_type == 9 || g.trace_op_type == 10 || g.trace_op_type == 11 || g.trace_op_type == 12)
     g.probing_dimension = 4;
+
+  // all timeslices from one 4D computation: the noise fills every timeslice, so the
+  // coloring must separate sites in time as well
+  if( g.trace_all_timeslices && ( g.trace_op_type == 1 || g.trace_op_type == 2 ) )
+    g.probing_dimension = 4;
 }
 
 // number of lattice sites stored per process at a given depth

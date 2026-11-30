@@ -808,6 +808,11 @@ void read_global_info( FILE *in ) {
   save_pt = &(g.trace_seed_offset); g.trace_seed_offset = 0;
   read_parameter( &save_pt, "trace seed offset:", "%d", 1, in, _DEFAULT_SET);
 
+  // 3D disconnected traces (trace op types 1, 2): 0 = per-timeslice computation,
+  // 1 = all timeslices at once from one 4D computation (4D coloring)
+  save_pt = &(g.trace_all_timeslices); g.trace_all_timeslices = 0;
+  read_parameter( &save_pt, "trace all timeslices:", "%d", 1, in, _DEFAULT_SET);
+
   // Note: There is actually no default set for the three following values
   // Though, when using the code as a library, no configuration paths are required.
   save_pt = &(g.in);
