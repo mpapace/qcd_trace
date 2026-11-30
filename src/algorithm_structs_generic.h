@@ -275,6 +275,13 @@ typedef struct {
     vector_PRECISION mlmc_b2;
     vector_PRECISION mlmc_testing;
 
+    // all timeslices from one 4D computation ("trace all timeslices: 1"):
+    // ts_active: the kernel fills ts_out[t] for every global timeslice t
+    // ts_a, ts_b, ts_c: finest-grid buffers
+    int ts_active;
+    complex_PRECISION *ts_out;
+    vector_PRECISION ts_a, ts_b, ts_c;
+
     // to store the Rademacher vector    
     vector_PRECISION rademacher_vector;
     vector_PRECISION rademacher_buffer;

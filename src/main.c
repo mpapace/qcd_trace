@@ -312,8 +312,12 @@ int main( int argc, char **argv ) {
           (g.trace_op_type == 10) ? "4D MGMLMC" :
           (g.trace_op_type == 11) ? "4D split MGMLMC" :
           (g.trace_op_type == 12) ? "4D plain Hutchinson, gamma" : "trace";
-        snprintf( title, 160, "%s (trace op type %d, gamma %d, time slice %d)",
-                  name, g.trace_op_type, g.gamma_idx, g.time_slice );
+        if( g.trace_all_timeslices && ( g.trace_op_type == 1 || g.trace_op_type == 2 ) )
+          snprintf( title, 160, "%s (trace op type %d, gamma %d, all timeslices from one 4D computation)",
+                    name, g.trace_op_type, g.gamma_idx );
+        else
+          snprintf( title, 160, "%s (trace op type %d, gamma %d, time slice %d)",
+                    name, g.trace_op_type, g.gamma_idx, g.time_slice );
         trace_report_print( title );
       }
       END_MASTER(threadingx)

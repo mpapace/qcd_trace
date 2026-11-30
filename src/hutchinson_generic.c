@@ -15,7 +15,28 @@ struct sample {
   // imaginary parts of the samples; negative if undefined (one sample)
   int n_samples;
   double var_re, var_im;
+  // per-timeslice results when h->ts_active (else NULL): mean and per-sample
+  // variances of real and imaginary parts for every global timeslice
+  complex_PRECISION *ts_mean;
+  double *ts_var_re, *ts_var_im;
 };
+
+// Record the per-timeslice results of one piece in the trace summary and free them.
+static void report_piece_ts_PRECISION( const char *label, struct sample *estimate, struct Thread *threading ){
+  if( estimate->ts_mean == NULL ) return;
+  int nt = g.global_lattice[0][T];
+  START_MASTER(threading)
+  if( g.my_rank == 0 ){
+    complex_double *m = (complex_double*) malloc( nt*sizeof(complex_double) );
+    for( int t=0; t<nt; t++ ) m[t] = (complex_double) estimate->ts_mean[t];
+    trace_report_add_ts( label, nt, m, estimate->ts_var_re, estimate->ts_var_im, estimate->n_samples );
+    free( m );
+  }
+  END_MASTER(threading)
+  SYNC_CORES(threading)
+  free( estimate->ts_mean ); free( estimate->ts_var_re ); free( estimate->ts_var_im );
+  estimate->ts_mean = NULL; estimate->ts_var_re = NULL; estimate->ts_var_im = NULL;
+}
 
 // Record one estimate as (part of) a piece of the trace summary, with factor weight.
 static void report_piece_PRECISION( const char *label, struct sample estimate, double weight,
@@ -67,6 +88,15 @@ void hutchinson_diver_PRECISION_alloc( level_struct *l, struct Thread *threading
   PUBLIC_MALLOC( h->hadamard_vector, complex_PRECISION, l->inner_vector_size );
   PUBLIC_MALLOC( h->probing_vector, complex_PRECISION, l->inner_vector_size );
 
+  h->ts_active = 0;
+  h->ts_out = NULL; h->ts_a = NULL; h->ts_b = NULL; h->ts_c = NULL;
+  if( g.trace_all_timeslices ){
+    PUBLIC_MALLOC( h->ts_out, complex_PRECISION, g.global_lattice[0][T] );
+    PUBLIC_MALLOC( h->ts_a, complex_PRECISION, l->inner_vector_size );
+    PUBLIC_MALLOC( h->ts_b, complex_PRECISION, l->inner_vector_size );
+    PUBLIC_MALLOC( h->ts_c, complex_PRECISION, l->inner_vector_size );
+  }
+
   for ( i=0;i<g.num_levels;i++ ) {
     h->max_iters[i] = g.trace_max_iters[i];
     h->min_iters[i] = g.trace_min_iters[i];
@@ -87,6 +117,13 @@ void hutchinson_diver_PRECISION_free( level_struct *l, struct Thread *threading 
   PUBLIC_FREE( h->rademacher_buffer, complex_PRECISION, l->inner_vector_size );
   PUBLIC_FREE( h->hadamard_vector, complex_PRECISION, l->inner_vector_size );
   PUBLIC_FREE( h->probing_vector, complex_PRECISION, l->inner_vector_size );
+
+  if( g.trace_all_timeslices ){
+    PUBLIC_FREE( h->ts_out, complex_PRECISION, g.global_lattice[0][T] );
+    PUBLIC_FREE( h->ts_a, complex_PRECISION, l->inner_vector_size );
+    PUBLIC_FREE( h->ts_b, complex_PRECISION, l->inner_vector_size );
+    PUBLIC_FREE( h->ts_c, complex_PRECISION, l->inner_vector_size );
+  }
 }
 
 
@@ -319,6 +356,15 @@ struct sample probing_hutchinson_blind_PRECISION( level_struct *l, hutchinson_PR
   complex_PRECISION* traces  = (complex_PRECISION*) malloc( num_colors*sizeof(complex_PRECISION) );
   for( i=0; i<max_iters; i++ ) samples[i] = 0.0;
 
+  // all timeslices from one 4D computation: ts_samples[i*nt+t] (thread-private copies,
+  // all threads read the same h->ts_out after the kernel)
+  int nt = g.global_lattice[0][T];
+  complex_PRECISION* ts_samples = NULL;
+  if( h->ts_active ){
+    ts_samples = (complex_PRECISION*) malloc( max_iters*nt*sizeof(complex_PRECISION) );
+    for( j=0; j<max_iters*nt; j++ ) ts_samples[j] = 0.0;
+  }
+
   compute_core_start_end( 0, vl->inner_vector_size, &start, &end, vl, threading );
 
   estimate.acc_trace = 0.0;
@@ -354,6 +400,9 @@ struct sample probing_hutchinson_blind_PRECISION( level_struct *l, hutchinson_PR
 
         traces[g.coloring_count] += one_sample;
         estimate.acc_trace += one_sample;
+        if( h->ts_active )
+          for( int t=0; t<nt; t++ ) ts_samples[i*nt+t] += h->ts_out[t];
+        SYNC_CORES(threading)   // ts_out is rewritten by the next kernel call
 
         // restore z0 for the next probing vector
         vector_PRECISION_copy( h->rademacher_vector, h->rademacher_buffer, start, end, vl );
@@ -374,6 +423,8 @@ struct sample probing_hutchinson_blind_PRECISION( level_struct *l, hutchinson_PR
     for( j=0; j<num_colors; j++ )
       samples[i] += traces[j];
     if( hp ) samples[i] = samples[i]/num_colors;
+    if( hp && h->ts_active )
+      for( int t=0; t<nt; t++ ) ts_samples[i*nt+t] /= num_colors;
 
     START_MASTER(threading)
     if(g.my_rank==0) printf("\n[Trace of it %d = %e %c i%e]\n", i, creal(samples[i]),
@@ -426,6 +477,31 @@ struct sample probing_hutchinson_blind_PRECISION( level_struct *l, hutchinson_PR
     estimate.var_im /= ( max_iters - 1 );
   }
 
+  // per-timeslice means and per-sample variances
+  estimate.ts_mean = NULL; estimate.ts_var_re = NULL; estimate.ts_var_im = NULL;
+  if( h->ts_active ){
+    estimate.ts_mean   = (complex_PRECISION*) malloc( nt*sizeof(complex_PRECISION) );
+    estimate.ts_var_re = (double*) malloc( nt*sizeof(double) );
+    estimate.ts_var_im = (double*) malloc( nt*sizeof(double) );
+    for( int t=0; t<nt; t++ ){
+      complex_PRECISION mean = 0.0;
+      for( j=0; j<max_iters; j++ ) mean += ts_samples[j*nt+t];
+      mean = mean/max_iters;
+      estimate.ts_mean[t] = mean;
+      estimate.ts_var_re[t] = -1.0; estimate.ts_var_im[t] = -1.0;
+      if( max_iters > 1 ){
+        double vr = 0.0, vi = 0.0;
+        for( j=0; j<max_iters; j++ ){
+          vr += ( creal(ts_samples[j*nt+t]) - creal(mean) )*( creal(ts_samples[j*nt+t]) - creal(mean) );
+          vi += ( cimag(ts_samples[j*nt+t]) - cimag(mean) )*( cimag(ts_samples[j*nt+t]) - cimag(mean) );
+        }
+        estimate.ts_var_re[t] = vr/( max_iters - 1 );
+        estimate.ts_var_im[t] = vi/( max_iters - 1 );
+      }
+    }
+    free( ts_samples );
+  }
+
   free(samples);
   free(traces);
 
@@ -440,11 +516,16 @@ complex_PRECISION gamma_3D_hutchinson_driver_PRECISION( level_struct *l, struct 
   level_struct* lx = l;
 
   // set the pointer to the finest-level Hutchinson estimator
-  h->hutch_compute_one_sample = gamma_3D_hutchinson_plain_PRECISION;
+  h->hutch_compute_one_sample = g.trace_all_timeslices ? gamma_3D_alltime_plain_PRECISION
+                                                       : gamma_3D_hutchinson_plain_PRECISION;
+  h->ts_active = g.trace_all_timeslices;
 
   estimate = probing_hutchinson_blind_PRECISION( lx, h, 0, 0, threading );
   trace += estimate.acc_trace / estimate.sample_size;
-  report_piece_PRECISION( "plain Hutchinson (level 1)", estimate, 1.0, threading );
+  report_piece_PRECISION( g.trace_all_timeslices ? "plain Hutchinson (level 1), sum over all timeslices"
+                                                 : "plain Hutchinson (level 1)", estimate, 1.0, threading );
+  report_piece_ts_PRECISION( "plain Hutchinson (level 1)", &estimate, threading );
+  h->ts_active = 0;
 
   // if deflation vectors are available
   //if(g.trace_deflation_type[l->depth] != 0){
@@ -723,6 +804,130 @@ void apply_M_timeslice_PRECISION( vector_PRECISION out, vector_PRECISION in, lev
   compute_core_start_end( 0, l->inner_vector_size, &start, &end, l, threading );
   vector_PRECISION_copy( out, h->mlmc_b2, start, end, l );
   SYNC_CORES(threading)
+}
+
+// ---------------------------------------------------------------------------
+// All timeslices from one 4D computation ("trace all timeslices: 1", types 1, 2).
+// The noise z fills every timeslice (4D coloring), one solve per probing vector,
+// and Tr[ Gamma(t) D^-1(t,t) ] is read off for every t at once.
+// ---------------------------------------------------------------------------
+
+// h->ts_out[t] = sum_{x on timeslice t} a(x)^dagger G b(x) for every global timeslice t,
+// G = Gamma (g.gamma_idx) if with_gamma, else 1. a, b on the finest grid l.
+// Uses h->ts_c when with_gamma.
+static void timeslice_products_PRECISION( vector_PRECISION a, vector_PRECISION b, int with_gamma,
+                                          level_struct *l, hutchinson_PRECISION_struct *h,
+                                          struct Thread *threading ){
+  vector_PRECISION c = b;
+  if( with_gamma ){
+    apply_gamma_idx_PRECISION( h->ts_c, b, l, threading );
+    c = h->ts_c;
+  }
+
+  int nt = g.global_lattice[0][T], nvar = l->num_lattice_site_var, *st = g.site_t[0];
+  START_MASTER(threading)
+  complex_PRECISION *loc = (complex_PRECISION*) calloc( nt, sizeof(complex_PRECISION) );
+  for( int s=0; s<l->num_inner_lattice_sites; s++ ){
+    complex_PRECISION acc = 0.0;
+    for( int k=0; k<nvar; k++ ) acc += conj( a[s*nvar+k] )*c[s*nvar+k];
+    loc[ st[s] ] += acc;
+  }
+  MPI_Allreduce( loc, h->ts_out, nt, MPI_COMPLEX_PRECISION, MPI_SUM, g.comm_cart );
+  free( loc );
+  END_MASTER(threading)
+  SYNC_MASTER_TO_ALL(threading)
+}
+
+static complex_PRECISION timeslice_sum_PRECISION( hutchinson_PRECISION_struct *h ){
+  complex_PRECISION sum = 0.0;
+  for( int t=0; t<g.global_lattice[0][T]; t++ ) sum += h->ts_out[t];
+  return sum;
+}
+
+// out (finest grid) = P_hat_l in (level l); uses h->ts_c and h->mlmc_testing as buffers.
+static void prolongate_to_finest_PRECISION( vector_PRECISION out, vector_PRECISION in, level_struct *l,
+                                            hutchinson_PRECISION_struct *h, struct Thread *threading ){
+  level_struct *levels[g.num_levels];
+  int nlev = 0, l_index = -1, start, end;
+  for( level_struct *lt = h->finest_level; lt != NULL; lt = lt->next_level ){
+    if( lt == l ) l_index = nlev;
+    levels[nlev++] = lt;
+  }
+  if( l_index < 0 ) error0("prolongate_to_finest: level not found\n");
+
+  compute_core_start_end( 0, l->inner_vector_size, &start, &end, l, threading );
+  vector_PRECISION_copy( h->ts_c, in, start, end, l );
+  SYNC_CORES(threading)
+  for( int i = l_index; i > 0; i-- ){
+    level_struct *fine = levels[i-1];
+    apply_P_PRECISION( h->mlmc_testing, h->ts_c, fine, threading );
+    compute_core_start_end( 0, fine->inner_vector_size, &start, &end, fine, threading );
+    vector_PRECISION_copy( h->ts_c, h->mlmc_testing, start, end, fine );
+    SYNC_CORES(threading)
+  }
+  compute_core_start_end( 0, levels[0]->inner_vector_size, &start, &end, levels[0], threading );
+  vector_PRECISION_copy( out, h->ts_c, start, end, levels[0] );
+  SYNC_CORES(threading)
+}
+
+// plain: samples z^dagger Pi_t D^-1 Gamma z for all t (b = D^-1 Gamma z), returns their sum over t
+complex_PRECISION gamma_3D_alltime_plain_PRECISION( int type_appl, level_struct *l, hutchinson_PRECISION_struct* h, struct Thread *threading ){
+  gmres_PRECISION_struct* p = get_p_struct_PRECISION( l );
+  if ( type_appl != -1 ) error0("gamma_3D_alltime_plain: only type_appl = -1 is supported\n");
+
+  apply_gamma_idx_PRECISION( p->b, h->rademacher_vector, l, threading );
+  apply_solver_PRECISION( l, threading );
+  timeslice_products_PRECISION( h->rademacher_vector, p->x, 0, l, h, threading );
+  return timeslice_sum_PRECISION( h );
+}
+
+// MGMLMC level-l term (not the coarsest), z on level l, X_l = A_l^-1 - P_l A_{l+1}^-1 R_l:
+//   Tr[ Pi_t Gamma P_hat_l X_l R_hat_l ] = Tr[ R_hat_l Pi_t Gamma P_hat_l X_l ]
+//   sample_t = sum_{x on t} (P_hat_l z)(x)^dagger Gamma (P_hat_l X_l z)(x)
+complex_PRECISION gamma_3D_alltime_mlmc_difference_PRECISION( int type_appl, level_struct *l, hutchinson_PRECISION_struct* h, struct Thread *threading ){
+  int start, end;
+  gmres_PRECISION_struct* p = get_p_struct_PRECISION( l );
+  vector_PRECISION v = h->rademacher_vector;   // z (times probing vector) on level l
+  if ( type_appl != -1 ) error0("gamma_3D_alltime_mlmc_difference: only type_appl = -1 is supported\n");
+
+  // x1 = A_l^-1 z in h->mlmc_b1
+  compute_core_start_end( 0, l->inner_vector_size, &start, &end, l, threading );
+  vector_PRECISION_copy( p->b, v, start, end, l );
+  SYNC_CORES(threading)
+  apply_solver_PRECISION( l, threading );
+  vector_PRECISION_copy( h->mlmc_b1, p->x, start, end, l );
+  SYNC_CORES(threading)
+
+  // x2 = P_l A_{l+1}^-1 R_l z in h->mlmc_b2
+  apply_R_PRECISION( l->next_level->p_PRECISION.b, v, l, threading );
+  apply_solver_PRECISION( l->next_level, threading );
+  apply_P_PRECISION( h->mlmc_b2, l->next_level->p_PRECISION.x, l, threading );
+
+  vector_PRECISION_minus( h->mlmc_b1, h->mlmc_b1, h->mlmc_b2, start, end, l );
+  SYNC_CORES(threading)
+
+  prolongate_to_finest_PRECISION( h->ts_b, h->mlmc_b1, l, h, threading );
+  prolongate_to_finest_PRECISION( h->ts_a, v, l, h, threading );
+  timeslice_products_PRECISION( h->ts_a, h->ts_b, 1, h->finest_level, h, threading );
+  return timeslice_sum_PRECISION( h );
+}
+
+// MGMLMC coarsest term: sample_t = sum_{x on t} (P_hat_L z)(x)^dagger Gamma (P_hat_L A_L^-1 z)(x)
+complex_PRECISION gamma_3D_alltime_mlmc_coarsest_PRECISION( int type_appl, level_struct *l, hutchinson_PRECISION_struct* h, struct Thread *threading ){
+  int start, end;
+  gmres_PRECISION_struct* p = get_p_struct_PRECISION( l );
+  vector_PRECISION v = h->rademacher_vector;   // z (times probing vector) on level L
+  if ( type_appl != -1 ) error0("gamma_3D_alltime_mlmc_coarsest: only type_appl = -1 is supported\n");
+
+  compute_core_start_end( 0, l->inner_vector_size, &start, &end, l, threading );
+  vector_PRECISION_copy( p->b, v, start, end, l );
+  SYNC_CORES(threading)
+  apply_solver_PRECISION( l, threading );
+
+  prolongate_to_finest_PRECISION( h->ts_b, p->x, l, h, threading );
+  prolongate_to_finest_PRECISION( h->ts_a, v, l, h, threading );
+  timeslice_products_PRECISION( h->ts_a, h->ts_b, 1, h->finest_level, h, threading );
+  return timeslice_sum_PRECISION( h );
 }
 
 // 3D MGMLMC, level-l term (not the coarsest), on the grid of level l:
@@ -1240,11 +1445,17 @@ complex_PRECISION gamma_3D_mlmc_hutchinson_driver_PRECISION( level_struct *l, st
   lx = l;
   for( i=0; i<g.num_levels-1; i++ ){
     // set the pointer to the mlmc difference operator
-    h->hutch_compute_one_sample = gamma_3D_mlmc_difference_PRECISION;
+    h->hutch_compute_one_sample = g.trace_all_timeslices ? gamma_3D_alltime_mlmc_difference_PRECISION
+                                                         : gamma_3D_mlmc_difference_PRECISION;
+    h->ts_active = g.trace_all_timeslices;
     // colors and dilution are looped inside the blind routine, with one shared z0 per sample
     estimate = probing_hutchinson_blind_PRECISION( lx, h, 0, i, threading );
     trace += estimate.acc_trace / estimate.sample_size;
-    { char label[64]; snprintf( label, 64, "level %d - level %d", i+1, i+2 ); report_piece_PRECISION( label, estimate, 1.0, threading ); }
+    { char label[96];
+      snprintf( label, 96, g.trace_all_timeslices ? "level %d - level %d, sum over all timeslices" : "level %d - level %d", i+1, i+2 );
+      report_piece_PRECISION( label, estimate, 1.0, threading );
+      snprintf( label, 96, "level %d - level %d", i+1, i+2 );
+      report_piece_ts_PRECISION( label, &estimate, threading ); }
     
     //if deflation vectors are available
     //if(g.trace_deflation_type[lx->depth] != 0){
@@ -1255,12 +1466,19 @@ complex_PRECISION gamma_3D_mlmc_hutchinson_driver_PRECISION( level_struct *l, st
 
   // coarsest level
   // set the pointer to the coarsest-level Hutchinson estimator
-  h->hutch_compute_one_sample = gamma_3D_mlmc_coarsest_PRECISION;
+  h->hutch_compute_one_sample = g.trace_all_timeslices ? gamma_3D_alltime_mlmc_coarsest_PRECISION
+                                                       : gamma_3D_mlmc_coarsest_PRECISION;
+  h->ts_active = g.trace_all_timeslices;
   
   // colors and dilution are looped inside the blind routine, with one shared z0 per sample
     estimate = probing_hutchinson_blind_PRECISION( lx, h, 0, i, threading );
     trace += estimate.acc_trace / estimate.sample_size;
-    { char label[64]; snprintf( label, 64, "coarsest (level %d)", g.num_levels ); report_piece_PRECISION( label, estimate, 1.0, threading ); }
+    { char label[96];
+      snprintf( label, 96, g.trace_all_timeslices ? "coarsest (level %d), sum over all timeslices" : "coarsest (level %d)", g.num_levels );
+      report_piece_PRECISION( label, estimate, 1.0, threading );
+      snprintf( label, 96, "coarsest (level %d)", g.num_levels );
+      report_piece_ts_PRECISION( label, &estimate, threading ); }
+  h->ts_active = 0;
   //if deflation vectors are available
   //if(g.trace_deflation_type[lx->depth] != 0){
   //  trace += hutchinson_deflated_direct_term_PRECISION( lx, h, threading );

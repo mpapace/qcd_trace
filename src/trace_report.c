@@ -18,8 +18,102 @@ typedef struct {
 static trace_piece pieces[TRACE_REPORT_MAX_PIECES];
 static int num_pieces = 0;
 
+// Per-timeslice pieces: mean, per-sample variances (re, im) for every timeslice t.
+typedef struct {
+  char label[TRACE_REPORT_LABEL];
+  int nt, n_samples;
+  complex_double *mean;
+  double *var_re, *var_im;      // per sample, negative if undefined
+} trace_ts_piece;
+
+static trace_ts_piece ts_pieces[TRACE_REPORT_MAX_PIECES];
+static int num_ts_pieces = 0;
+
 void trace_report_reset( void ){
   num_pieces = 0;
+  for( int k=0; k<num_ts_pieces; k++ ){
+    free( ts_pieces[k].mean ); free( ts_pieces[k].var_re ); free( ts_pieces[k].var_im );
+  }
+  num_ts_pieces = 0;
+}
+
+void trace_report_add_ts( const char *label, int nt, const complex_double *mean,
+                          const double *var_re, const double *var_im, int n_samples ){
+  if( num_ts_pieces == TRACE_REPORT_MAX_PIECES ){
+    printf("trace_report: more than %d per-timeslice pieces, %s not recorded\n", TRACE_REPORT_MAX_PIECES, label);
+    return;
+  }
+  trace_ts_piece *p = &ts_pieces[num_ts_pieces++];
+  snprintf( p->label, TRACE_REPORT_LABEL, "%s", label );
+  p->nt = nt; p->n_samples = n_samples;
+  p->mean   = (complex_double*) malloc( nt*sizeof(complex_double) );
+  p->var_re = (double*) malloc( nt*sizeof(double) );
+  p->var_im = (double*) malloc( nt*sizeof(double) );
+  for( int t=0; t<nt; t++ ){
+    p->mean[t] = mean[t]; p->var_re[t] = var_re[t]; p->var_im[t] = var_im[t];
+  }
+}
+
+// one table row per timeslice: trace, variance per sample, variance of the estimate, standard error
+static void print_ts_header( void ){
+  printf("  %3s %18s %18s %5s | %12s %12s %12s | %12s %12s %12s | %12s %12s %12s\n",
+         "t", "trace re", "trace im", "N",
+         "var/smp re", "var/smp im", "var/smp tot",
+         "var est re", "var est im", "var est tot",
+         "stderr re", "stderr im", "stderr tot");
+}
+
+static void print_ts_row( int t, complex_double val, int n, double vs_re, double vs_im,
+                          double vm_re, double vm_im, int have_sample_var, int undefined ){
+  if( n > 0 ) printf("  %3d %18.10e %18.10e %5d | ", t, creal(val), cimag(val), n);
+  else        printf("  %3d %18.10e %18.10e %5s | ", t, creal(val), cimag(val), "-");
+  if( undefined ){ printf("%12s %12s %12s | %12s %12s %12s | %12s %12s %12s\n",
+                          "n/a","n/a","n/a","n/a","n/a","n/a","n/a","n/a","n/a"); return; }
+  if( have_sample_var ) printf("%12.4e %12.4e %12.4e | ", vs_re, vs_im, vs_re+vs_im);
+  else                  printf("%12s %12s %12s | ", "-", "-", "-");
+  printf("%12.4e %12.4e %12.4e | %12.4e %12.4e %12.4e\n", vm_re, vm_im, vm_re+vm_im,
+         sqrt(vm_re), sqrt(vm_im), sqrt(vm_re+vm_im));
+}
+
+static void trace_report_print_ts( void ){
+  if( num_ts_pieces == 0 ) return;
+  int nt = ts_pieces[0].nt;
+
+  printf("\n---------------- Per-timeslice results (all timeslices from one 4D computation) ----------------\n");
+  for( int k=0; k<num_ts_pieces; k++ ){
+    trace_ts_piece *p = &ts_pieces[k];
+    printf("\n%s  (%d samples per timeslice)\n", p->label, p->n_samples);
+    print_ts_header();
+    for( int t=0; t<p->nt; t++ ){
+      int undefined = ( p->var_re[t] < 0 || p->var_im[t] < 0 || p->n_samples < 2 );
+      print_ts_row( t, p->mean[t], p->n_samples, p->var_re[t], p->var_im[t],
+                    undefined ? 0 : p->var_re[t]/p->n_samples, undefined ? 0 : p->var_im[t]/p->n_samples,
+                    1, undefined );
+    }
+  }
+
+  // total per timeslice: sum of the pieces, variances of the estimates add (independent noise per piece)
+  printf("\nTOTAL per timeslice (%d piece%s; variance = sum of the pieces' variances of the estimate)\n",
+         num_ts_pieces, (num_ts_pieces == 1) ? "" : "s");
+  print_ts_header();
+  complex_double sum_all = 0;
+  for( int t=0; t<nt; t++ ){
+    complex_double val = 0; double vm_re = 0, vm_im = 0; int undefined = 0, n = ts_pieces[0].n_samples;
+    for( int k=0; k<num_ts_pieces; k++ ){
+      trace_ts_piece *p = &ts_pieces[k];
+      if( t >= p->nt ) continue;
+      val += p->mean[t];
+      if( p->var_re[t] < 0 || p->var_im[t] < 0 || p->n_samples < 2 ){ undefined = 1; continue; }
+      vm_re += p->var_re[t]/p->n_samples;
+      vm_im += p->var_im[t]/p->n_samples;
+      if( p->n_samples != n ) n = -1;
+    }
+    sum_all += val;
+    print_ts_row( t, val, n, 0, 0, vm_re, vm_im, 0, undefined );
+  }
+  printf("\nSum over all timeslices of the total: %.10e %c i%.10e\n", creal(sum_all),
+         (cimag(sum_all) < 0) ? '-' : '+', fabs(cimag(sum_all)));
+  printf("(its variance is in the TOTAL of the summary above: the timeslices share the noise)\n");
 }
 
 // var_re, var_im: per-sample (unbiased) variances of the real and imaginary parts,
@@ -94,6 +188,7 @@ void trace_report_print( const char *title ){
   if( undefined ) printf("    (pieces with a single sample are left out of the variance)\n");
   print_variances( "variance", tv_re, tv_im );
   print_std_errors( tv_re, tv_im );
+  trace_report_print_ts();
   printf("==========================================================================\n\n");
   fflush(0);
 }
