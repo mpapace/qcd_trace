@@ -192,3 +192,59 @@ void trace_report_print( const char *title ){
   printf("==========================================================================\n\n");
   fflush(0);
 }
+
+// ---------------------------------------------------------------------------
+// Overview of the per-timeslice computations: after each timeslice, the TOTAL of the
+// current summary is stored as one row; printed at the end of the run.
+// Different timeslices use independent noise.
+// ---------------------------------------------------------------------------
+typedef struct {
+  int t, n, undefined;
+  complex_double value;
+  double vm_re, vm_im;
+} trace_overview_row;
+
+static trace_overview_row *overview = NULL;
+static int num_overview = 0, cap_overview = 0;
+
+void trace_report_overview_reset( void ){
+  num_overview = 0;
+}
+
+void trace_report_overview_add( int t ){
+  if( num_overview == cap_overview ){
+    cap_overview = ( cap_overview == 0 ) ? 64 : 2*cap_overview;
+    overview = (trace_overview_row*) realloc( overview, cap_overview*sizeof(trace_overview_row) );
+  }
+  trace_overview_row *r = &overview[num_overview++];
+  r->t = t; r->value = 0; r->vm_re = 0; r->vm_im = 0; r->undefined = 0;
+  r->n = ( num_pieces > 0 ) ? pieces[0].n_samples : 0;
+  for( int k=0; k<num_pieces; k++ ){
+    r->value += pieces[k].value;
+    r->vm_re += pieces[k].vm_re;
+    r->vm_im += pieces[k].vm_im;
+    r->undefined |= pieces[k].undefined;
+    if( pieces[k].n_samples != r->n || pieces[k].n_est != 1 ) r->n = -1;
+  }
+}
+
+void trace_report_overview_print( const char *title ){
+  if( num_overview == 0 ) return;
+  printf("\n==================== Per-timeslice overview: %s ====================\n", title);
+  printf("(TOTAL of each computed timeslice; each timeslice uses independent noise)\n");
+  print_ts_header();
+  complex_double sum = 0; double sv_re = 0, sv_im = 0; int undefined = 0;
+  for( int k=0; k<num_overview; k++ ){
+    trace_overview_row *r = &overview[k];
+    print_ts_row( r->t, r->value, r->n, 0, 0, r->vm_re, r->vm_im, 0, r->undefined );
+    sum += r->value; sv_re += r->vm_re; sv_im += r->vm_im; undefined |= r->undefined;
+  }
+  if( num_overview > 1 ){
+    printf("\nSum over the %d computed timeslices: %.10e %c i%.10e", num_overview, creal(sum),
+           (cimag(sum) < 0) ? '-' : '+', fabs(cimag(sum)));
+    if( undefined ) printf("   (variance n/a)\n");
+    else printf("   standard error re %.6e  im %.6e  total %.6e\n", sqrt(sv_re), sqrt(sv_im), sqrt(sv_re+sv_im));
+  }
+  printf("==========================================================================\n\n");
+  fflush(0);
+}

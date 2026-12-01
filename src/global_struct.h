@@ -156,7 +156,9 @@ typedef struct global_struct
 
     int gamma_idx;
     int trace_seed_offset;
-    int trace_all_timeslices; // 3D disconnected traces: 0 one timeslice per computation, 1 all timeslices from one 4D computation // offset of the trace RNG seed: use a different value for each job to be pooled
+    int trace_all_timeslices;
+    // per-timeslice 3D disconnected traces: timeslices to compute ("trace time slices:")
+    int trace_time_slices_all, num_trace_time_slices, *trace_time_slices; // 3D disconnected traces: 0 one timeslice per computation, 1 all timeslices from one 4D computation // offset of the trace RNG seed: use a different value for each job to be pooled
 
     double *variances; //variance of the estimator at every level
     double **var_pc; //variance per color

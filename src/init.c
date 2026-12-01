@@ -565,6 +565,9 @@ void method_finalize( level_struct *l ) {
     g.site_t = NULL;
   }
 
+  free( g.trace_time_slices );
+  g.trace_time_slices = NULL;
+
   if(g.my_rank==0){
     for(int level = 0; level < g.num_levels; level++)
       FREE(g.var_pc[level], double*, g.trace_max_iters[level]);
@@ -629,6 +632,50 @@ void method_finalize( level_struct *l ) {
 #endif
 }
 
+
+// "trace time slices:" for the per-timeslice 3D disconnected traces (trace op types 1, 2
+// with "trace all timeslices: 0"): "all", or a list of timeslices, e.g. "0 5 17".
+// Default (key missing): timeslice 0 only. Values are checked against T in main.
+void read_trace_time_slices( FILE *in ) {
+  char line[100000];
+  const char *key = "trace time slices:";
+  int found = 0;
+
+  g.trace_time_slices_all = 0;
+  g.num_trace_time_slices = 0;
+  g.trace_time_slices = NULL;
+
+  fseek( in, 0L, SEEK_SET );
+  while ( !found && fgets( line, 100000, in ) ) {
+    char *pt = strstr( line, key ), *comment = strstr( line, "//" );
+    if ( pt == NULL || ( comment != NULL && comment < pt ) ) continue;
+    found = 1;
+    pt += strlen( key );
+    if ( comment != NULL ) *comment = '\0';
+    if ( strstr( pt, "all" ) != NULL ) {
+      g.trace_time_slices_all = 1;
+    } else {
+      char *end;
+      int cap = 16;
+      g.trace_time_slices = (int*) malloc( cap*sizeof(int) );
+      for ( long v = strtol( pt, &end, 10 ); end != pt; v = strtol( pt, &end, 10 ) ) {
+        if ( g.num_trace_time_slices == cap ) {
+          cap *= 2;
+          g.trace_time_slices = (int*) realloc( g.trace_time_slices, cap*sizeof(int) );
+        }
+        g.trace_time_slices[ g.num_trace_time_slices++ ] = (int) v;
+        pt = end;
+      }
+      if ( g.num_trace_time_slices == 0 )
+        error0("\"trace time slices:\" needs \"all\" or a list of timeslices\n");
+    }
+  }
+  if ( !found ) {
+    g.trace_time_slices = (int*) malloc( sizeof(int) );
+    g.trace_time_slices[0] = 0;
+    g.num_trace_time_slices = 1;
+  }
+}
 
 int read_parameter( void **save_at, char *search_pattern, char *read_format, int number, FILE *read_from, int set_default ) {
 
@@ -812,6 +859,8 @@ void read_global_info( FILE *in ) {
   // 1 = all timeslices at once from one 4D computation (4D coloring)
   save_pt = &(g.trace_all_timeslices); g.trace_all_timeslices = 0;
   read_parameter( &save_pt, "trace all timeslices:", "%d", 1, in, _DEFAULT_SET);
+
+  read_trace_time_slices( in );
 
   // Note: There is actually no default set for the three following values
   // Though, when using the code as a library, no configuration paths are required.

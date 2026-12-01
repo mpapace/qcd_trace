@@ -42,5 +42,6 @@ struct Thread;
   void set_dd_alpha_amg_parameters( struct dd_alpha_amg_parameters *amg_params, level_struct *l );
   void update_dd_alpha_amg_parameters( const struct dd_alpha_amg_parameters *amg_params, level_struct *l );
   void parameter_update( level_struct *l );
+  void read_trace_time_slices( FILE *in );
   int read_parameter( void **save_at, char *search_pattern, char *read_format, int number, FILE *read_from, int set_default );
 #endif

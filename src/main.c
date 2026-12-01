@@ -151,8 +151,44 @@ int main( int argc, char **argv ) {
     }
 
     int coloring_flag = 0; //Prevents the coloring to be done at every timeslice in 4D coloring case
+
+    // timeslices to compute:
+    // - connected (types 6, 7, 8): all timeslices
+    // - 3D disconnected per timeslice (types 1, 2 with "trace all timeslices: 0"):
+    //   the timeslices of "trace time slices:" (all, or a list; default 0)
+    // - otherwise (4D traces, all timeslices from one 4D computation): one pass
+    int T_global = g.global_lattice[0][0];
+    int per_timeslice_3D = ( g.trace_op_type == 1 || g.trace_op_type == 2 ) && !g.trace_all_timeslices;
+    int num_ts = 1, *ts_list = NULL;
+    if( g.trace_op_type == 6 || g.trace_op_type == 7 || g.trace_op_type == 8 ||
+        ( per_timeslice_3D && g.trace_time_slices_all ) ){
+      num_ts = T_global;
+      ts_list = (int*) malloc( num_ts*sizeof(int) );
+      for( int t=0; t<num_ts; t++ ) ts_list[t] = t;
+    } else if( per_timeslice_3D ){
+      num_ts = g.num_trace_time_slices;
+      ts_list = (int*) malloc( num_ts*sizeof(int) );
+      for( int k=0; k<num_ts; k++ ){
+        ts_list[k] = g.trace_time_slices[k];
+        if( ts_list[k] < 0 || ts_list[k] >= T_global )
+          error0("trace time slices: timeslice %d out of range 0..%d\n", ts_list[k], T_global-1);
+      }
+    } else {
+      ts_list = (int*) malloc( sizeof(int) );
+      ts_list[0] = 0;
+    }
+    if( per_timeslice_3D && g.my_rank==0 ){
+      printf("\nTimeslices to compute (%d):", num_ts);
+      for( int k=0; k<num_ts; k++ ) printf(" %d", ts_list[k]);
+      printf("\n");
+    }
+    START_MASTER(threadingx)
+    if(g.my_rank==0) trace_report_overview_reset();
+    END_MASTER(threadingx)
+
     //for(g.time_slice = 0; g.time_slice < g.global_lattice[0][0]; g.time_slice++){
-    for(g.time_slice = 0; g.time_slice < 1; g.time_slice++){
+    for( int its = 0; its < num_ts; its++ ){
+      g.time_slice = ts_list[its];
       
       if(g.my_rank==0) printf("\n\n Timeslice %d\n\n",  g.time_slice);
 
@@ -319,10 +355,22 @@ int main( int argc, char **argv ) {
           snprintf( title, 160, "%s (trace op type %d, gamma %d, time slice %d)",
                     name, g.trace_op_type, g.gamma_idx, g.time_slice );
         trace_report_print( title );
+        if( per_timeslice_3D ) trace_report_overview_add( g.time_slice );
       }
       END_MASTER(threadingx)
 
     }
+
+    // overview of all computed timeslices (per-timeslice 3D disconnected traces)
+    START_MASTER(threadingx)
+    if( g.my_rank==0 && per_timeslice_3D ){
+      char title[160];
+      snprintf( title, 160, "%s (trace op type %d, gamma %d)",
+                (g.trace_op_type == 1) ? "3D MGMLMC" : "3D plain Hutchinson", g.trace_op_type, g.gamma_idx );
+      trace_report_overview_print( title );
+    }
+    END_MASTER(threadingx)
+    free( ts_list );
     
     hutchinson_diver_double_free( &l, &threading );  
     
